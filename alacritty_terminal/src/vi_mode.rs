@@ -112,6 +112,12 @@ impl ViModeCursor {
                     self.point.line -= 1;
                 }
                 self.point.column = Column(0);
+
+                // Skip leading separators (shell/tmux borders, whitespace).
+                let last_column = term.last_column();
+                while self.point.column < last_column && is_separator(term, self.point) {
+                    self.point.column += 1;
+                }
             },
             ViMotion::Last => self.point = last(term, self.point),
             ViMotion::FirstOccupied => self.point = first_occupied(term, self.point),
@@ -220,8 +226,11 @@ fn last<T>(term: &Term<T>, mut point: Point) -> Point {
 
         last_occupied_in_line(term, point.line).unwrap_or(point)
     } else {
-        // Jump to last column when beyond the last occupied cell.
-        Point::new(point.line, term.last_column())
+        // Clamp to the last occupied (non-separator) cell so trailing borders
+        // and whitespace are never selected; fall back to the last column on an
+        // otherwise empty line.
+        last_occupied_in_line(term, point.line)
+            .unwrap_or_else(|| Point::new(point.line, term.last_column()))
     }
 }
 
@@ -370,14 +379,14 @@ fn word<T: EventListener>(
 fn first_occupied_in_line<T>(term: &Term<T>, line: Line) -> Option<Point> {
     (0..term.columns())
         .map(|col| Point::new(line, Column(col)))
-        .find(|&point| !is_space(term, point))
+        .find(|&point| !is_separator(term, point))
 }
 
 /// Find last non-empty cell in line.
 fn last_occupied_in_line<T>(term: &Term<T>, line: Line) -> Option<Point> {
     (0..term.columns())
         .map(|col| Point::new(line, Column(col)))
-        .rfind(|&point| !is_space(term, point))
+        .rfind(|&point| !is_separator(term, point))
 }
 
 /// Advance point based on direction.
@@ -394,6 +403,22 @@ fn is_space<T>(term: &Term<T>, point: Point) -> bool {
     let cell = &term.grid()[point.line][point.column];
     !cell.flags().intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
         && (cell.c == ' ' || cell.c == '\t')
+}
+
+/// Check if cell at point is blank (whitespace) or a semantic separator.
+///
+/// Separators are the same `semantic_escape_chars` the mouse uses for word
+/// selection, so shell/tmux borders (e.g. `║`) added to that config are
+/// skipped by vi motions that land on line edges (`0`, `$`, `^`, `H`/`M`/`L`,
+/// `gg`, `G`).
+fn is_separator<T>(term: &Term<T>, point: Point) -> bool {
+    if is_space(term, point) {
+        return true;
+    }
+
+    let cell = &term.grid()[point.line][point.column];
+    !cell.flags().intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+        && term.semantic_escape_chars().contains(cell.c)
 }
 
 /// Check if the cell at a point contains the WRAPLINE flag.

@@ -44,6 +44,13 @@ const TITLE_STACK_MAX_DEPTH: usize = 4096;
 /// Default semantic escape characters.
 pub const SEMANTIC_ESCAPE_CHARS: &str = ",│`|:\"' ()[]{}<>\t";
 
+/// Double-line box-drawing characters (U+2550..=U+256C), used as shell/tmux
+/// borders. Stripped from the ends of each line when copying a line selection,
+/// and skipped when highlighting a line selection.
+pub fn is_border_char(c: char) -> bool {
+    ('\u{2550}'..='\u{256C}').contains(&c)
+}
+
 /// Max size of the keyboard modes.
 const KEYBOARD_MODE_STACK_MAX_DEPTH: usize = TITLE_STACK_MAX_DEPTH;
 
@@ -544,7 +551,12 @@ impl<T> Term<T> {
                 res += self.line_to_string(end.line, start.column..end.column, true).trim_end();
             },
             Some(Selection { ty: SelectionType::Lines, .. }) => {
-                res = self.bounds_to_string(start, end) + "\n";
+                // Strip double-line box-drawing borders (and surrounding
+                // whitespace) from both ends of each selected line.
+                for line in self.bounds_to_string(start, end).split('\n') {
+                    res += line.trim_matches(|c| is_border_char(c) || c == ' ' || c == '\t');
+                    res += "\n";
+                }
             },
             _ => {
                 res = self.bounds_to_string(start, end);

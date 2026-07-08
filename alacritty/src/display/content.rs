@@ -6,10 +6,12 @@ use std::{cmp, mem};
 use alacritty_terminal::event::EventListener;
 use alacritty_terminal::grid::{Dimensions, Indexed};
 use alacritty_terminal::index::{Column, Line, Point};
-use alacritty_terminal::selection::SelectionRange;
+use alacritty_terminal::selection::{SelectionRange, SelectionType};
 use alacritty_terminal::term::cell::{Cell, Flags, Hyperlink};
 use alacritty_terminal::term::search::{Match, RegexSearch};
-use alacritty_terminal::term::{self, RenderableContent as TerminalContent, Term, TermMode};
+use alacritty_terminal::term::{
+    self, RenderableContent as TerminalContent, Term, TermMode, is_border_char,
+};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor};
 
 use crate::config::UiConfig;
@@ -35,6 +37,8 @@ pub struct RenderableContent<'a> {
     colors: &'a List,
     focused_match: Option<&'a Match>,
     size: &'a SizeInfo,
+    /// Skip highlighting border chars, i.e. an active line selection.
+    strip_line_borders: bool,
 }
 
 impl<'a> RenderableContent<'a> {
@@ -47,6 +51,10 @@ impl<'a> RenderableContent<'a> {
         let search = search_state.dfas().map(|dfas| HintMatches::visible_regex_matches(term, dfas));
         let focused_match = search_state.focused_match();
         let terminal_content = term.renderable_content();
+
+        // Line selections strip border chars from each line, so don't highlight them.
+        let strip_line_borders =
+            term.selection.as_ref().is_some_and(|s| s.ty == SelectionType::Lines);
 
         // Find terminal cursor shape.
         let cursor_shape = if terminal_content.cursor.shape == CursorShape::Hidden
@@ -84,6 +92,7 @@ impl<'a> RenderableContent<'a> {
             search,
             config,
             hint,
+            strip_line_borders,
         }
     }
 
@@ -224,7 +233,7 @@ impl RenderableCell {
                 content.terminal_content.cursor.point,
                 content.cursor_shape,
             )
-        });
+        }) && !(content.strip_line_borders && is_border_char(cell.c));
 
         let display_offset = content.terminal_content.display_offset;
         let viewport_start = Point::new(Line(-(display_offset as i32)), Column(0));
