@@ -44,11 +44,27 @@ const TITLE_STACK_MAX_DEPTH: usize = 4096;
 /// Default semantic escape characters.
 pub const SEMANTIC_ESCAPE_CHARS: &str = ",│`|:\"' ()[]{}<>\t";
 
-/// Double-line box-drawing characters (U+2550..=U+256C), used as shell/tmux
-/// borders. Stripped from the ends of each line when copying a line selection,
-/// and skipped when highlighting a line selection.
+/// Double-line box-drawing characters (U+2550..=U+256C) and the arrows
+/// (U+2190..=U+2193) tmux embeds in them, used as shell/tmux borders. Stripped
+/// from the ends of each line when copying a selection, and skipped when
+/// highlighting one.
 pub fn is_border_char(c: char) -> bool {
-    ('\u{2550}'..='\u{256C}').contains(&c)
+    ('\u{2550}'..='\u{256C}').contains(&c) || ('\u{2190}'..='\u{2193}').contains(&c)
+}
+
+/// Strip border characters and adjoining whitespace from the ends of a line.
+///
+/// Unlike the unconditional trim used for line selections, an end run is only
+/// stripped when it actually contains a border character, so selections of
+/// plain (indented) text are copied unchanged.
+fn strip_edge_borders(line: &str) -> &str {
+    let strippable = |c: char| c == ' ' || c == '\t' || is_border_char(c);
+
+    let trimmed = line.trim_end_matches(strippable);
+    let line = if line[trimmed.len()..].contains(is_border_char) { trimmed } else { line };
+
+    let trimmed = line.trim_start_matches(strippable);
+    if line[..line.len() - trimmed.len()].contains(is_border_char) { trimmed } else { line }
 }
 
 /// Max size of the keyboard modes.
@@ -560,6 +576,12 @@ impl<T> Term<T> {
             },
             _ => {
                 res = self.bounds_to_string(start, end);
+
+                // Strip borders from each line's edges, unless the selection is a
+                // single cell (so a manually selected border char can be copied).
+                if start != end {
+                    res = res.split('\n').map(strip_edge_borders).collect::<Vec<_>>().join("\n");
+                }
             },
         }
 

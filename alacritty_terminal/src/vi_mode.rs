@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use crate::event::EventListener;
 use crate::grid::{Dimensions, GridCell};
 use crate::index::{Boundary, Column, Direction, Line, Point, Side};
-use crate::term::Term;
 use crate::term::cell::Flags;
+use crate::term::{Term, is_border_char};
 
 /// Possible vi mode motion movements.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -407,10 +407,9 @@ fn is_space<T>(term: &Term<T>, point: Point) -> bool {
 
 /// Check if cell at point is blank (whitespace) or a semantic separator.
 ///
-/// Separators are the same `semantic_escape_chars` the mouse uses for word
-/// selection, so shell/tmux borders (e.g. `║`) added to that config are
-/// skipped by vi motions that land on line edges (`0`, `$`, `^`, `H`/`M`/`L`,
-/// `gg`, `G`).
+/// Separators are shell/tmux border characters plus the same
+/// `semantic_escape_chars` the mouse uses for word selection, so vi motions
+/// that land on line edges (`0`, `$`, `^`, `H`/`M`/`L`, `gg`, `G`) skip them.
 fn is_separator<T>(term: &Term<T>, point: Point) -> bool {
     if is_space(term, point) {
         return true;
@@ -418,7 +417,7 @@ fn is_separator<T>(term: &Term<T>, point: Point) -> bool {
 
     let cell = &term.grid()[point.line][point.column];
     !cell.flags().intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
-        && term.semantic_escape_chars().contains(cell.c)
+        && (is_border_char(cell.c) || term.semantic_escape_chars().contains(cell.c))
 }
 
 /// Check if the cell at a point contains the WRAPLINE flag.

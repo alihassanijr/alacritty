@@ -52,9 +52,15 @@ impl<'a> RenderableContent<'a> {
         let focused_match = search_state.focused_match();
         let terminal_content = term.renderable_content();
 
-        // Line selections strip border chars from each line, so don't highlight them.
-        let strip_line_borders =
-            term.selection.as_ref().is_some_and(|s| s.ty == SelectionType::Lines);
+        // Selections strip border chars from each line's edges when copied, so
+        // don't highlight them — except a single-cell selection, which copies raw.
+        let strip_line_borders = term.selection.as_ref().is_some_and(|s| match s.ty {
+            SelectionType::Lines => true,
+            SelectionType::Simple | SelectionType::Semantic => {
+                terminal_content.selection.is_some_and(|range| range.start != range.end)
+            },
+            SelectionType::Block => false,
+        });
 
         // Find terminal cursor shape.
         let cursor_shape = if terminal_content.cursor.shape == CursorShape::Hidden

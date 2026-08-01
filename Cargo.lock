@@ -32,7 +32,7 @@ dependencies = [
 
 [[package]]
 name = "alacritty"
-version = "0.17.0-ali0"
+version = "0.17.0-ali1"
 dependencies = [
  "ahash",
  "alacritty_config",

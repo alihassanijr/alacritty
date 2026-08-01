@@ -1,13 +1,15 @@
-# Vi Mode Border-Skip — Change Log (ali0 build)
+# Vi Mode Border-Skip — Change Log (ali1 build)
 
 Custom modification to Alacritty 0.17.0. Two behaviors:
 
 1. Vi-mode cursor **motions** skip shell/tmux border chars (and whitespace) when
    landing on line edges, driven by the same `semantic_escape_chars` config the
    mouse already uses.
-2. **Line selection** (vi `V` or mouse triple-click) strips double-line box
-   borders (`U+2550..=U+256C`) from the start/end of each line — both from the
-   copied text and from the visible highlight.
+2. **Line selection** (vi `V` or mouse triple-click) and **multiline normal
+   selection** (vi `v` across lines, mouse drag across lines) strip border
+   chars — the double-line box range `U+2550..=U+256C` plus the arrows
+   `←↑→↓` (`U+2190..=U+2193`) tmux embeds in borders — from the start/end of
+   each line, both from the copied text and from the visible highlight.
 
 ## What it does
 
@@ -31,11 +33,14 @@ Example — line `║║some text`, press `0` → cursor lands on `s`, not the f
 - `W`/`B`/`E` (whitespace WORD motions) left as-is; they stay whitespace-only (vim-consistent).
 - Mouse selection and `f`/`t` inline search: untouched. The edited helpers are vi-only.
 
-## Config required to activate (user's side)
+## Config (optional)
 
-The double-line box chars are **not** separators by default. Add them to
-`semantic_escape_chars` in `alacritty.toml`. This one config drives vi motions,
-mouse double-click, and `w`/`b`/`e` consistently.
+The border set (box chars + arrows) is now **baked into the build** — vi edge
+motions, selection stripping, and highlight skipping all work with no config.
+
+Adding the chars to `semantic_escape_chars` in `alacritty.toml` is only needed
+so `w`/`b`/`e` word motions and mouse double-click treat them as word
+boundaries (those paths read only the config set):
 
 ```toml
 [selection]
@@ -49,8 +54,8 @@ Alacritty live-reloads config — no rebuild needed to change the char set.
 
 ### 1. `alacritty_terminal/src/vi_mode.rs`
 
-New helper `is_separator()` — true for whitespace **or** any char in
-`semantic_escape_chars` (excluding wide-char spacers):
+New helper `is_separator()` — true for whitespace, a border char (built-in
+set), **or** any char in `semantic_escape_chars` (excluding wide-char spacers):
 
 ```rust
 /// Check if cell at point is blank (whitespace) or a semantic separator.
@@ -60,7 +65,7 @@ fn is_separator<T>(term: &Term<T>, point: Point) -> bool {
     }
     let cell = &term.grid()[point.line][point.column];
     !cell.flags().intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
-        && term.semantic_escape_chars().contains(cell.c)
+        && (is_border_char(cell.c) || term.semantic_escape_chars().contains(cell.c))
 }
 ```
 
@@ -86,19 +91,20 @@ when the cursor was already at/past the last content cell, which re-selected the
 trailing border. Now clamps to `last_occupied_in_line` (border-aware), falling
 back to `last_column()` only on an empty line.
 
-### 2. Line selection — copy + highlight (double-line box chars only)
+### 2. Selection copy + highlight (dedicated border set)
 
-Uses a dedicated set, **not** `semantic_escape_chars`: only the double-line box
-range `U+2550..=U+256C`. New helper in `alacritty_terminal/src/term/mod.rs`:
+Uses a dedicated hardcoded set, **not** `semantic_escape_chars`: the double-line
+box range plus tmux's border arrows. In `alacritty_terminal/src/term/mod.rs`:
 
 ```rust
 pub fn is_border_char(c: char) -> bool {
-    ('\u{2550}'..='\u{256C}').contains(&c)
+    ('\u{2550}'..='\u{256C}').contains(&c) || ('\u{2190}'..='\u{2193}').contains(&c)
 }
 ```
 
-**Copy** — `selection_to_string`, `SelectionType::Lines` branch: trims border
-chars + whitespace from both ends of each line (middle untouched):
+**Copy, line selection** — `selection_to_string`, `SelectionType::Lines` branch:
+trims border chars + whitespace unconditionally from both ends of each line
+(middle untouched):
 
 ```rust
 for line in self.bounds_to_string(start, end).split('\n') {
@@ -107,31 +113,47 @@ for line in self.bounds_to_string(start, end).split('\n') {
 }
 ```
 
-**Highlight** — `alacritty/src/display/content.rs`: when a `SelectionType::Lines`
-selection is active (`strip_line_borders`), border cells are not marked selected,
-so they render un-highlighted to match the copied text:
+**Copy, normal/semantic selection** — `_` branch of the same match: unless the
+selection is a single cell, each line is trimmed with `strip_edge_borders`, a
+*conditional* trim — an end run of border/whitespace is only stripped if it
+contains at least one border char. So plain (indented) text copies are
+byte-identical to stock; middle borders are kept; and a manually selected single
+border char still copies (the single-cell exception, for grabbing a `║` on
+purpose):
+
+```rust
+res = self.bounds_to_string(start, end);
+if start != end {
+    res = res.split('\n').map(strip_edge_borders).collect::<Vec<_>>().join("\n");
+}
+```
+
+**Highlight** — `alacritty/src/display/content.rs`: `strip_line_borders` is true
+for a `Lines` selection, or a `Simple`/`Semantic` selection larger than a single
+cell. While true, border cells are not marked selected, so they render
+un-highlighted to match the copied text:
 
 ```rust
 let is_selected = /* contains_cell(...) */
     && !(content.strip_line_borders && is_border_char(cell.c));
 ```
 
-Caveat: the highlight skips *all* border chars in the line (incl. mid-line),
-while copy strips only leading/trailing. Identical for edge borders (pane sides);
-differs only for a rare mid-line box char surrounded by text.
+Caveat: the highlight skips *all* border chars in selected lines (incl.
+mid-line), while copy strips only leading/trailing runs. Identical for edge
+borders (pane sides); differs only for a rare mid-line box char inside text.
 
 ### 3. `alacritty/Cargo.toml` (version tag)
 
 Marks the binary as a modified build. `build.rs` feeds `CARGO_PKG_VERSION` into
-the `VERSION` env, so `alacritty --version` shows `0.17.0-ali0 (<git-hash>)`.
+the `VERSION` env, so `alacritty --version` shows `0.17.0-ali1 (<git-hash>)`.
 
 ```toml
 [package]
 name = "alacritty"
-version = "0.17.0-ali0"   # was "0.17.0"
+version = "0.17.0-ali1"   # was "0.17.0"
 ```
 
-`-ali0` is a valid semver pre-release tag; `Cargo.lock` regenerates on build.
+`-ali1` is a valid semver pre-release tag; `Cargo.lock` regenerates on build.
 
 ### 4. `extra/osx/Alacritty.app/Contents/Info.plist` (macOS About view)
 
@@ -140,7 +162,7 @@ The macOS "About Alacritty" menu reads the app bundle plist, **not**
 
 ```xml
 <key>CFBundleShortVersionString</key>
-<string>0.17.0-ali0</string>   <!-- was 0.17.0 -->
+<string>0.17.0-ali1</string>   <!-- was 0.17.0 -->
 ```
 
 `CFBundleVersion` (the `(1)` suffix) left unchanged. Requires rebuilding the
@@ -151,10 +173,10 @@ The macOS "About Alacritty" menu reads the app bundle plist, **not**
 - Motion helpers (`is_separator`, `*_occupied_in_line`, `First`, `last`) are
   private to `vi_mode.rs` and only reachable from vi motions (guarded by
   `TermMode::VI`).
-- `is_separator` falls back to old whitespace behavior when
-  `semantic_escape_chars` is empty/unchanged, so default builds behave as before.
-- Line-selection strip/highlight is gated on `SelectionType::Lines`; Simple,
-  Block, and Semantic selections (incl. normal mouse drag) are untouched.
+- Selection stripping is gated: `Lines` always trims edges; `Simple`/`Semantic`
+  trim unless the selection is a single cell, and only edge runs containing a
+  border char, so single-char selections and plain-text copies are byte-identical
+  to stock. Block selections untouched.
 - No change to the terminal grid, clipboard plumbing, or non-vi input paths.
 
 ## Notes / related
