@@ -113,10 +113,16 @@ impl ViModeCursor {
                 }
                 self.point.column = Column(0);
 
-                // Skip leading separators (shell/tmux borders, whitespace).
-                let last_column = term.last_column();
-                while self.point.column < last_column && is_separator(term, self.point) {
-                    self.point.column += 1;
+                // Skip past the last leading border (shell/tmux), keeping the
+                // indentation that follows it.
+                let line = self.point.line;
+                let border = (0..term.last_column().0)
+                    .map(|col| Point::new(line, Column(col)))
+                    .take_while(|&point| is_space(term, point) || is_border(term, point))
+                    .filter(|&point| is_border(term, point))
+                    .last();
+                if let Some(border) = border {
+                    self.point.column = border.column + 1;
                 }
             },
             ViMotion::Last => self.point = last(term, self.point),
@@ -405,11 +411,16 @@ fn is_space<T>(term: &Term<T>, point: Point) -> bool {
         && (cell.c == ' ' || cell.c == '\t')
 }
 
+/// Check if cell at point is a shell/tmux border character.
+fn is_border<T>(term: &Term<T>, point: Point) -> bool {
+    is_border_char(term.grid()[point.line][point.column].c)
+}
+
 /// Check if cell at point is blank (whitespace) or a semantic separator.
 ///
 /// Separators are shell/tmux border characters plus the same
 /// `semantic_escape_chars` the mouse uses for word selection, so vi motions
-/// that land on line edges (`0`, `$`, `^`, `H`/`M`/`L`, `gg`, `G`) skip them.
+/// that land on line edges (`$`, `^`, `H`/`M`/`L`, `gg`, `G`) skip them.
 fn is_separator<T>(term: &Term<T>, point: Point) -> bool {
     if is_space(term, point) {
         return true;
@@ -497,6 +508,27 @@ mod tests {
 
         cursor = cursor.motion(&mut term, ViMotion::First);
         assert_eq!(cursor.point, Point::new(Line(0), Column(0)));
+    }
+
+    #[test]
+    fn motion_first_skips_border_keeps_indentation() {
+        let mut term = term();
+        term.grid_mut()[Line(0)][Column(0)].c = '║';
+        term.grid_mut()[Line(0)][Column(1)].c = ' ';
+        term.grid_mut()[Line(0)][Column(2)].c = ' ';
+        term.grid_mut()[Line(0)][Column(3)].c = 'x';
+        term.grid_mut()[Line(1)][Column(0)].c = ' ';
+        term.grid_mut()[Line(1)][Column(1)].c = 'y';
+
+        // Land right after the border, on the indentation.
+        let mut cursor = ViModeCursor::new(Point::new(Line(0), Column(3)));
+        cursor = cursor.motion(&mut term, ViMotion::First);
+        assert_eq!(cursor.point, Point::new(Line(0), Column(1)));
+
+        // No border: stay at column 0 like vim.
+        let mut cursor = ViModeCursor::new(Point::new(Line(1), Column(1)));
+        cursor = cursor.motion(&mut term, ViMotion::First);
+        assert_eq!(cursor.point, Point::new(Line(1), Column(0)));
     }
 
     #[test]

@@ -54,17 +54,46 @@ pub fn is_border_char(c: char) -> bool {
 
 /// Strip border characters and adjoining whitespace from the ends of a line.
 ///
-/// Unlike the unconditional trim used for line selections, an end run is only
-/// stripped when it actually contains a border character, so selections of
-/// plain (indented) text are copied unchanged.
+/// Trailing whitespace is always removed. Beyond that, an end run is only
+/// stripped when it actually contains a border character, so selections of plain
+/// (indented) text keep their indentation. At the start of the line only the run
+/// up to the last border is removed, keeping the indentation of the pane content
+/// that follows it.
 fn strip_edge_borders(line: &str) -> &str {
     let strippable = |c: char| c == ' ' || c == '\t' || is_border_char(c);
 
     let trimmed = line.trim_end_matches(strippable);
-    let line = if line[trimmed.len()..].contains(is_border_char) { trimmed } else { line };
+    let line = if line[trimmed.len()..].contains(is_border_char) {
+        trimmed
+    } else {
+        line.trim_end_matches([' ', '\t'])
+    };
 
-    let trimmed = line.trim_start_matches(strippable);
-    if line[..line.len() - trimmed.len()].contains(is_border_char) { trimmed } else { line }
+    let leading = &line[..line.len() - line.trim_start_matches(strippable).len()];
+    match leading.char_indices().rev().find(|&(_, c)| is_border_char(c)) {
+        Some((i, c)) => &line[i + c.len_utf8()..],
+        None => line,
+    }
+}
+
+/// Split text into lines, strip borders from their edges, then drop the leading
+/// whitespace shared by all non-empty lines so only relative indentation is kept.
+fn strip_borders_and_dedent(text: &str) -> Vec<&str> {
+    let lines: Vec<&str> = text.split('\n').map(strip_edge_borders).collect();
+
+    let is_blank = |c: char| c == ' ' || c == '\t';
+    let indent = lines
+        .iter()
+        .copied()
+        .filter(|line| !line.is_empty())
+        .map(|line| &line[..line.len() - line.trim_start_matches(is_blank).len()])
+        .reduce(|a, b| {
+            let len = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
+            &a[..len]
+        })
+        .unwrap_or("");
+
+    lines.into_iter().map(|line| line.strip_prefix(indent).unwrap_or(line)).collect()
 }
 
 /// Max size of the keyboard modes.
@@ -567,20 +596,21 @@ impl<T> Term<T> {
                 res += self.line_to_string(end.line, start.column..end.column, true).trim_end();
             },
             Some(Selection { ty: SelectionType::Lines, .. }) => {
-                // Strip double-line box-drawing borders (and surrounding
-                // whitespace) from both ends of each selected line.
-                for line in self.bounds_to_string(start, end).split('\n') {
-                    res += line.trim_matches(|c| is_border_char(c) || c == ' ' || c == '\t');
+                // Strip shell/tmux borders from both ends of each selected line
+                // and the indentation common to all of them.
+                let text = self.bounds_to_string(start, end);
+                for line in strip_borders_and_dedent(&text) {
+                    res += line;
                     res += "\n";
                 }
             },
             _ => {
                 res = self.bounds_to_string(start, end);
 
-                // Strip borders from each line's edges, unless the selection is a
+                // Strip borders and common indentation, unless the selection is a
                 // single cell (so a manually selected border char can be copied).
                 if start != end {
-                    res = res.split('\n').map(strip_edge_borders).collect::<Vec<_>>().join("\n");
+                    res = strip_borders_and_dedent(&res).join("\n");
                 }
             },
         }
@@ -2551,6 +2581,32 @@ mod tests {
     use crate::term::cell::{Cell, Flags};
     use crate::term::test::TermSize;
     use crate::vte::ansi::{self, CharsetIndex, Handler, StandardCharset};
+
+    #[test]
+    fn strip_edge_borders_keeps_indentation() {
+        assert_eq!(strip_edge_borders("    foo"), "    foo");
+        assert_eq!(strip_edge_borders("║    foo   ║"), "    foo");
+        assert_eq!(strip_edge_borders(" ║║\tfoo ║"), "\tfoo");
+        assert_eq!(strip_edge_borders("foo ║ bar"), "foo ║ bar");
+        assert_eq!(strip_edge_borders("║"), "");
+
+        // Trailing whitespace never copied, border or not.
+        assert_eq!(strip_edge_borders("foo   "), "foo");
+        assert_eq!(strip_edge_borders("║ foo \t"), " foo");
+    }
+
+    #[test]
+    fn strip_borders_and_dedent_keeps_relative_indentation() {
+        let text = "║  x = 1\n║  if x == y:\n║\n║    return 1";
+        assert_eq!(strip_borders_and_dedent(text), ["x = 1", "if x == y:", "", "  return 1"]);
+
+        // Mixed indentation shares only the common prefix.
+        assert_eq!(strip_borders_and_dedent("\t  a\n\tb"), ["  a", "b"]);
+        assert_eq!(strip_borders_and_dedent("  a\n\tb"), ["  a", "\tb"]);
+
+        // Single line loses all of its indentation.
+        assert_eq!(strip_borders_and_dedent("    foo"), ["foo"]);
+    }
 
     #[test]
     fn scroll_display_page_up() {

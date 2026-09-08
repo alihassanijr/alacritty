@@ -1,15 +1,19 @@
-# Vi Mode Border-Skip — Change Log (ali1 build)
+# Vi Mode Border-Skip — Change Log (ali2 build)
 
 Custom modification to Alacritty 0.17.0. Two behaviors:
 
-1. Vi-mode cursor **motions** skip shell/tmux border chars (and whitespace) when
-   landing on line edges, driven by the same `semantic_escape_chars` config the
-   mouse already uses.
+1. Vi-mode cursor **motions** skip shell/tmux border chars when landing on line
+   edges. `0` skips *only* borders and lands on the indentation after them;
+   `^`/`$`/`H`/`M`/`L`/`gg`/`G` skip whitespace (as stock did) plus borders plus
+   `semantic_escape_chars`.
 2. **Line selection** (vi `V` or mouse triple-click) and **multiline normal
    selection** (vi `v` across lines, mouse drag across lines) strip border
    chars — the double-line box range `U+2550..=U+256C` plus the arrows
    `←↑→↓` (`U+2190..=U+2193`) tmux embeds in borders — from the start/end of
-   each line, both from the copied text and from the visible highlight.
+   each line, both from the copied text and from the visible highlight. The
+   copied text is then dedented: leading whitespace common to all non-empty
+   selected lines is dropped (like Python's `textwrap.dedent`), so only relative
+   indentation survives.
 
 ## What it does
 
@@ -18,7 +22,7 @@ In vi mode, motions that land on a line edge now skip leading/trailing
 
 | Motion | Key | Behavior after change |
 |--------|-----|-----------------------|
-| First | `0` | jumps past leading separators to first real char |
+| First | `0` | jumps past leading border(s) onto the indentation after them; column 0 if no border |
 | Last | `$` | jumps back past trailing separators to last real char |
 | FirstOccupied | `^` | first non-separator (was: first non-whitespace) |
 | High/Middle/Low | `H`/`M`/`L` | land on first non-separator of the line |
@@ -27,6 +31,8 @@ In vi mode, motions that land on a line edge now skip leading/trailing
 | Page scroll | `Ctrl+d`/`u`/`b`/`f` | land on first non-separator |
 
 Example — line `║║some text`, press `0` → cursor lands on `s`, not the first `║`.
+Line `║    def foo():`, press `0` → cursor lands on the first space after `║`
+(indentation kept); `^` → lands on `d`.
 
 **Unchanged on purpose:**
 - `w`/`b`/`e` (semantic words) already respected `semantic_escape_chars` — no edit needed.
@@ -69,17 +75,29 @@ fn is_separator<T>(term: &Term<T>, point: Point) -> bool {
 }
 ```
 
-`ViMotion::First` (`0`) — after moving to column 0, skip leading separators:
+`ViMotion::First` (`0`) — after moving to column 0, scan the leading run of
+whitespace/border cells and land right after the *last* border in it. No border
+in the run → stay at column 0 (stock/vim behavior, indentation not skipped):
 
 ```rust
 self.point.column = Column(0);
 
-// Skip leading separators (shell/tmux borders, whitespace).
-let last_column = term.last_column();
-while self.point.column < last_column && is_separator(term, self.point) {
-    self.point.column += 1;
+// Skip past the last leading border (shell/tmux), keeping the
+// indentation that follows it.
+let line = self.point.line;
+let border = (0..term.last_column().0)
+    .map(|col| Point::new(line, Column(col)))
+    .take_while(|&point| is_space(term, point) || is_border(term, point))
+    .filter(|&point| is_border(term, point))
+    .last();
+if let Some(border) = border {
+    self.point.column = border.column + 1;
 }
 ```
+
+Note: whitespace skipping here is **not** driven by `semantic_escape_chars`.
+`is_space()` is hardcoded to `' '`/`'\t'`; removing the space from the config
+only breaks `w`/`b`/`e` and double-click (words would span spaces).
 
 `first_occupied_in_line` / `last_occupied_in_line` — swapped `is_space` →
 `is_separator`. This is what propagates the behavior to `^`, `$`, `H`/`M`/`L`,
@@ -102,29 +120,84 @@ pub fn is_border_char(c: char) -> bool {
 }
 ```
 
-**Copy, line selection** — `selection_to_string`, `SelectionType::Lines` branch:
-trims border chars + whitespace unconditionally from both ends of each line
-(middle untouched):
+Both copy paths go through `strip_borders_and_dedent`, two steps per selection:
+
+**Step 1 — `strip_edge_borders`**, a *conditional* per-line trim:
+
+- Trailing: whitespace always dropped. The whole end run of border/whitespace is
+  dropped if it contains at least one border char (`foo   ║` → `foo`,
+  `foo   ` → `foo`).
+- Leading: only the run up to and including the *last* border is stripped, so
+  indentation after the border survives for step 2 (`║    foo` → `    foo`).
+- No border in the leading run → left side untouched. Middle borders are kept.
 
 ```rust
-for line in self.bounds_to_string(start, end).split('\n') {
-    res += line.trim_matches(|c| is_border_char(c) || c == ' ' || c == '\t');
+fn strip_edge_borders(line: &str) -> &str {
+    let strippable = |c: char| c == ' ' || c == '\t' || is_border_char(c);
+
+    let trimmed = line.trim_end_matches(strippable);
+    let line = if line[trimmed.len()..].contains(is_border_char) {
+        trimmed
+    } else {
+        line.trim_end_matches([' ', '\t'])
+    };
+
+    let leading = &line[..line.len() - line.trim_start_matches(strippable).len()];
+    match leading.char_indices().rev().find(|&(_, c)| is_border_char(c)) {
+        Some((i, c)) => &line[i + c.len_utf8()..],
+        None => line,
+    }
+}
+```
+
+**Step 2 — dedent**: the longest leading run of `' '`/`'\t'` shared by every
+non-empty line is dropped from each line. Relative indentation stays; a
+single-line selection loses all of its indentation. Applies whether or not any
+border was present.
+
+```
+║  x = 1              x = 1
+║  if x == y:    →    if x == y:
+║    return 1           return 1
+```
+
+```rust
+fn strip_borders_and_dedent(text: &str) -> Vec<&str> {
+    let lines: Vec<&str> = text.split('\n').map(strip_edge_borders).collect();
+
+    let is_blank = |c: char| c == ' ' || c == '\t';
+    let indent = lines
+        .iter()
+        .copied()
+        .filter(|line| !line.is_empty())
+        .map(|line| &line[..line.len() - line.trim_start_matches(is_blank).len()])
+        .reduce(|a, b| {
+            let len = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
+            &a[..len]
+        })
+        .unwrap_or("");
+
+    lines.into_iter().map(|line| line.strip_prefix(indent).unwrap_or(line)).collect()
+}
+```
+
+**Copy, line selection** — `selection_to_string`, `SelectionType::Lines` branch:
+
+```rust
+let text = self.bounds_to_string(start, end);
+for line in strip_borders_and_dedent(&text) {
+    res += line;
     res += "\n";
 }
 ```
 
 **Copy, normal/semantic selection** — `_` branch of the same match: unless the
-selection is a single cell, each line is trimmed with `strip_edge_borders`, a
-*conditional* trim — an end run of border/whitespace is only stripped if it
-contains at least one border char. So plain (indented) text copies are
-byte-identical to stock; middle borders are kept; and a manually selected single
-border char still copies (the single-cell exception, for grabbing a `║` on
-purpose):
+selection is a single cell (so a manually selected `║` still copies):
 
 ```rust
 res = self.bounds_to_string(start, end);
 if start != end {
-    res = res.split('\n').map(strip_edge_borders).collect::<Vec<_>>().join("\n");
+    res = strip_borders_and_dedent(&res).join("\n");
 }
 ```
 
@@ -145,15 +218,15 @@ borders (pane sides); differs only for a rare mid-line box char inside text.
 ### 3. `alacritty/Cargo.toml` (version tag)
 
 Marks the binary as a modified build. `build.rs` feeds `CARGO_PKG_VERSION` into
-the `VERSION` env, so `alacritty --version` shows `0.17.0-ali1 (<git-hash>)`.
+the `VERSION` env, so `alacritty --version` shows `0.17.0-ali2 (<git-hash>)`.
 
 ```toml
 [package]
 name = "alacritty"
-version = "0.17.0-ali1"   # was "0.17.0"
+version = "0.17.0-ali2"   # was "0.17.0"
 ```
 
-`-ali1` is a valid semver pre-release tag; `Cargo.lock` regenerates on build.
+`-ali2` is a valid semver pre-release tag; `Cargo.lock` regenerates on build.
 
 ### 4. `extra/osx/Alacritty.app/Contents/Info.plist` (macOS About view)
 
@@ -162,7 +235,7 @@ The macOS "About Alacritty" menu reads the app bundle plist, **not**
 
 ```xml
 <key>CFBundleShortVersionString</key>
-<string>0.17.0-ali1</string>   <!-- was 0.17.0 -->
+<string>0.17.0-ali2</string>   <!-- was 0.17.0 -->
 ```
 
 `CFBundleVersion` (the `(1)` suffix) left unchanged. Requires rebuilding the
@@ -173,10 +246,11 @@ The macOS "About Alacritty" menu reads the app bundle plist, **not**
 - Motion helpers (`is_separator`, `*_occupied_in_line`, `First`, `last`) are
   private to `vi_mode.rs` and only reachable from vi motions (guarded by
   `TermMode::VI`).
-- Selection stripping is gated: `Lines` always trims edges; `Simple`/`Semantic`
-  trim unless the selection is a single cell, and only edge runs containing a
-  border char, so single-char selections and plain-text copies are byte-identical
-  to stock. Block selections untouched.
+- Border stripping is gated: only edge runs containing a border char are
+  touched, and `Simple`/`Semantic` skip everything for a single-cell selection,
+  so single-char selections are byte-identical to stock. Dedent does apply to
+  plain (non-tmux) copies too — common indentation is dropped. Block selections
+  untouched.
 - No change to the terminal grid, clipboard plumbing, or non-vi input paths.
 
 ## Notes / related
