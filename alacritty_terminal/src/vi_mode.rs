@@ -1,4 +1,4 @@
-use std::cmp::min;
+use std::cmp::{max, min};
 
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::event::EventListener;
 use crate::grid::{Dimensions, GridCell};
 use crate::index::{Boundary, Column, Direction, Line, Point, Side};
+use crate::selection::SelectionType;
 use crate::term::cell::Flags;
 use crate::term::{Term, is_border_char};
 
@@ -218,6 +219,20 @@ fn last<T>(term: &Term<T>, mut point: Point) -> Point {
     // Expand across wide cells.
     point = term.expand_wide(point, Direction::Right);
 
+    // With a block selection, extend to the end of the longest selected line
+    // like vim's `$`, so a shorter line doesn't shrink the block.
+    let block = term.selection.as_ref().filter(|selection| selection.ty == SelectionType::Block);
+    if let Some(range) = block.and_then(|selection| selection.to_range(term)) {
+        let first = min(range.start.line, point.line);
+        let last = max(range.end.line, point.line);
+        let column = (first.0..=last.0)
+            .filter_map(|line| last_occupied_in_line(term, Line(line)))
+            .map(|occupied| occupied.column)
+            .max()
+            .unwrap_or_else(|| term.last_column());
+        return Point::new(point.line, column);
+    }
+
     // Find last non-empty cell in the current line.
     let occupied = last_occupied_in_line(term, point.line).unwrap_or_default();
 
@@ -315,9 +330,11 @@ fn semantic<T: EventListener>(
     // Make sure we jump above wide chars.
     point = term.expand_wide(point, direction);
 
-    // Skip whitespace.
+    // Skip whitespace and shell/tmux borders.
     let mut next_point = advance(term, point, direction);
-    while !is_boundary(term, point, direction) && is_space(term, next_point) {
+    while !is_boundary(term, point, direction)
+        && (is_space(term, next_point) || is_border(term, next_point))
+    {
         point = next_point;
         next_point = advance(term, point, direction);
     }
@@ -450,6 +467,7 @@ mod tests {
 
     use crate::event::VoidListener;
     use crate::index::{Column, Line};
+    use crate::selection::Selection;
     use crate::term::test::TermSize;
     use crate::term::{Config, Term};
     use crate::vte::ansi::Handler;
@@ -529,6 +547,55 @@ mod tests {
         let mut cursor = ViModeCursor::new(Point::new(Line(1), Column(1)));
         cursor = cursor.motion(&mut term, ViMotion::First);
         assert_eq!(cursor.point, Point::new(Line(1), Column(0)));
+    }
+
+    #[test]
+    fn motion_last_block_selection_uses_longest_line() {
+        let mut term = term();
+        term.grid_mut()[Line(0)][Column(0)].c = 'a';
+        for col in 0..6 {
+            term.grid_mut()[Line(1)][Column(col)].c = 'b';
+        }
+        term.grid_mut()[Line(2)][Column(0)].c = 'c';
+
+        // Block selection anchored on the first line, extended down to the third.
+        let anchor = Point::new(Line(0), Column(0));
+        let mut selection = Selection::new(SelectionType::Block, anchor, Side::Left);
+        selection.update(Point::new(Line(2), Column(0)), Side::Left);
+        selection.include_all();
+        term.selection = Some(selection);
+
+        // `$` on the short last line extends to the end of the longest line.
+        let mut cursor = ViModeCursor::new(Point::new(Line(2), Column(0)));
+        cursor = cursor.motion(&mut term, ViMotion::Last);
+        assert_eq!(cursor.point, Point::new(Line(2), Column(5)));
+
+        // Without a block selection `$` stays on the current line.
+        term.selection = None;
+        let mut cursor = ViModeCursor::new(Point::new(Line(2), Column(0)));
+        cursor = cursor.motion(&mut term, ViMotion::Last);
+        assert_eq!(cursor.point, Point::new(Line(2), Column(0)));
+    }
+
+    #[test]
+    fn semantic_motions_skip_borders() {
+        let mut term = term();
+        term.grid_mut()[Line(0)][Column(0)].c = 'a';
+        term.grid_mut()[Line(0)][Column(1)].c = 'b';
+        term.grid_mut()[Line(0)][Column(19)].c = '║';
+        term.grid_mut()[Line(1)][Column(0)].c = '║';
+        term.grid_mut()[Line(1)][Column(2)].c = 'c';
+        term.grid_mut()[Line(1)][Column(3)].c = 'd';
+
+        // `e` from the last word hops both borders to the next line's word end.
+        let mut cursor = ViModeCursor::new(Point::new(Line(0), Column(1)));
+        cursor = cursor.motion(&mut term, ViMotion::SemanticRightEnd);
+        assert_eq!(cursor.point, Point::new(Line(1), Column(3)));
+
+        // `b` from the first word hops back to the previous line's word start.
+        let mut cursor = ViModeCursor::new(Point::new(Line(1), Column(2)));
+        cursor = cursor.motion(&mut term, ViMotion::SemanticLeft);
+        assert_eq!(cursor.point, Point::new(Line(0), Column(0)));
     }
 
     #[test]

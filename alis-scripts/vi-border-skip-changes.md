@@ -23,20 +23,21 @@ In vi mode, motions that land on a line edge now skip leading/trailing
 | Motion | Key | Behavior after change |
 |--------|-----|-----------------------|
 | First | `0` | jumps past leading border(s) onto the indentation after them; column 0 if no border |
-| Last | `$` | jumps back past trailing separators to last real char |
+| Last | `$` | jumps back past trailing separators to last real char; in a block selection (`Ctrl+v`), to the end of the *longest* selected line |
 | FirstOccupied | `^` | first non-separator (was: first non-whitespace) |
 | High/Middle/Low | `H`/`M`/`L` | land on first non-separator of the line |
 | ScrollToTop | `gg` | first line, first non-separator column |
 | ScrollToBottom | `G` (Shift+g) | last line, first non-separator column |
 | Page scroll | `Ctrl+d`/`u`/`b`/`f` | land on first non-separator |
+| Semantic word | `w`/`b`/`e`/`ge` | border cells skipped like whitespace: from a line's last word `e`/`w` hop the right `║`, next line's left `║` and indentation to the next word (vim-like) instead of landing on the border |
 
 Example — line `║║some text`, press `0` → cursor lands on `s`, not the first `║`.
 Line `║    def foo():`, press `0` → cursor lands on the first space after `║`
 (indentation kept); `^` → lands on `d`.
 
 **Unchanged on purpose:**
-- `w`/`b`/`e` (semantic words) already respected `semantic_escape_chars` — no edit needed.
-- `W`/`B`/`E` (whitespace WORD motions) left as-is; they stay whitespace-only (vim-consistent).
+- `w`/`b`/`e` word *boundaries* still come from `semantic_escape_chars` (built-in border set is not added there); only the whitespace-skip step treats borders as blank.
+- `W`/`B`/`E` (whitespace WORD motions) left as-is; they still stop on a border cell.
 - Mouse selection and `f`/`t` inline search: untouched. The edited helpers are vi-only.
 
 ## Config (optional)
@@ -108,6 +109,13 @@ only breaks `w`/`b`/`e` and double-click (words would span spaces).
 when the cursor was already at/past the last content cell, which re-selected the
 trailing border. Now clamps to `last_occupied_in_line` (border-aware), falling
 back to `last_column()` only on an empty line.
+
+`last()` with an active **block selection** (`Ctrl+v`) — column = max
+`last_occupied_in_line` over anchor..cursor lines, like vim's block `$`. Without
+it the clamp above shrank the block to the current (shorter) line. Not sticky:
+`h`/`l` move the block edge as usual; `j` onto a longer line needs `$` again.
+Block copy already `trim_end()`s each line, so copied text matches vim's ragged
+yank.
 
 ### 2. Selection copy + highlight (dedicated border set)
 
