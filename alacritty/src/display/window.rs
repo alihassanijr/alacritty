@@ -23,7 +23,10 @@ use std::fmt::{self, Display, Formatter};
 #[cfg(target_os = "macos")]
 use {
     objc2::MainThreadMarker,
-    objc2_app_kit::{NSColorSpace, NSView},
+    objc2_app_kit::{
+        NSAutoresizingMaskOptions, NSBox, NSBoxType, NSColor, NSColorSpace, NSTitlePosition,
+        NSView, NSWindowOrderingMode,
+    },
     winit::platform::macos::{OptionAsAlt, WindowAttributesExtMacOS, WindowExtMacOS},
 };
 
@@ -198,6 +201,11 @@ impl Window {
 
         #[cfg(target_os = "macos")]
         use_srgb_color_space(&window);
+
+        #[cfg(target_os = "macos")]
+        if config.window.decorations == Decorations::Full {
+            add_titlebar_background(&window);
+        }
 
         let scale_factor = window.scale_factor();
         log::info!("Window scale factor: {scale_factor}");
@@ -534,4 +542,51 @@ fn use_srgb_color_space(window: &WinitWindow) {
     };
 
     view.window().unwrap().setColorSpace(Some(&NSColorSpace::sRGBColorSpace()));
+}
+
+/// Put an opaque system-colored view behind the title bar.
+///
+/// The window background stays clear, so the terminal keeps its opacity while macOS draws the
+/// title bar over a normal window background.
+#[cfg(target_os = "macos")]
+fn add_titlebar_background(window: &WinitWindow) {
+    let mtm = match MainThreadMarker::new() {
+        Some(mtm) => mtm,
+        None => return,
+    };
+
+    let view = match window.window_handle().unwrap().as_raw() {
+        RawWindowHandle::AppKit(handle) => unsafe { handle.ns_view.cast::<NSView>().as_ref() },
+        _ => return,
+    };
+
+    // SAFETY: All views belong to this window and are only touched on the main thread.
+    unsafe {
+        // The title bar container is a sibling of the content view inside the window frame.
+        let theme_frame = match view.superview() {
+            Some(theme_frame) => theme_frame,
+            None => return,
+        };
+        let subviews = theme_frame.subviews();
+        let titlebar = match subviews
+            .iter()
+            .find(|sub| sub.class().name() == c"NSTitlebarContainerView")
+        {
+            Some(titlebar) => titlebar,
+            None => return,
+        };
+
+        let backing = NSBox::new(mtm);
+        backing.setBoxType(NSBoxType::Custom);
+        backing.setTitlePosition(NSTitlePosition::NoTitle);
+        backing.setBorderWidth(0.);
+        backing.setFillColor(&NSColor::windowBackgroundColor());
+        backing.setFrame(titlebar.bounds());
+        backing.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable
+                | NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
+
+        titlebar.addSubview_positioned_relativeTo(&backing, NSWindowOrderingMode::Below, None);
+    }
 }
